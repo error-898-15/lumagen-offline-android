@@ -68,6 +68,7 @@ jobs:
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ] || [ ! -f gradlew ]; then
             # Generate the wrapper in an empty temp dir so it never evaluates this project's build scripts
             WRAP_DIR="$(mktemp -d)"
+            touch "$WRAP_DIR/settings.gradle"
             (cd "$WRAP_DIR" && gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }} --distribution-type bin)
             mkdir -p gradle/wrapper
             cp "$WRAP_DIR/gradlew" ./gradlew

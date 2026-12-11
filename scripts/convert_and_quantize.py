@@ -22,6 +22,13 @@ import tempfile
 from pathlib import Path
 from typing import Dict
 
+try:
+    import numpy  # noqa: F401  (safetensors.torch.save_file needs numpy)
+except ImportError:
+    print("Installing missing dependency: numpy ...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "numpy"], check=True)
+    import numpy  # noqa: F401
+
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load_file, save_file
@@ -213,7 +220,7 @@ def ensure_sd_cli(explicit_path: str | None, work_dir: Path) -> Path:
     print("[1/4] Building sd-cli converter from leejet/stable-diffusion.cpp...")
     if not repo_dir.exists():
         subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/leejet/stable-diffusion.cpp.git", str(repo_dir)],
+            ["git", "clone", "--depth", "1", "--recursive", "--shallow-submodules", "https://github.com/leejet/stable-diffusion.cpp.git", str(repo_dir)],
             check=True,
         )
     subprocess.run(
@@ -270,6 +277,10 @@ def main() -> int:
         merged_state.update(_build_sd_unet_key_map(_load_component_weights(snapshot_dir / "unet")))
         merged_state.update(_convert_clip_to_ldm(_load_component_weights(snapshot_dir / "text_encoder")))
         merged_state.update(_convert_vae_to_ldm(_load_component_weights(snapshot_dir / "vae")))
+
+        # safetensors rejects shared-memory / non-contiguous tensors -> make each one independent
+        for _k in list(merged_state.keys()):
+            merged_state[_k] = merged_state[_k].detach().contiguous().clone()
 
         save_file(merged_state, str(merged_safetensors))
         del merged_state

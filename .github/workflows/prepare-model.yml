@@ -34,7 +34,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build git
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir "safetensors>=0.4.3" "huggingface-hub>=0.24.0"
+          pip install --no-cache-dir "numpy>=1.26.0" "safetensors>=0.4.3" "huggingface-hub>=0.24.0"
+          python -c "import numpy, torch, safetensors; print('numpy', numpy.__version__, '| torch', torch.__version__)"
 
       - name: Download & quantize SDXS-512 to ~650MB GGUF
         run: |

@@ -1,0 +1,69 @@
+name: Prepare 650MB Offline AI Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      quant_type:
+        description: "Quantization format (q4_k recommended for ~650MB)"
+        required: true
+        default: "q4_k"
+        type: choice
+        options:
+          - q4_k
+          - q4_0
+
+permissions:
+  contents: write
+
+jobs:
+  convert-model:
+    name: Quantize SDXS-512 Model in Cloud
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build tools & CPU PyTorch
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build git
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir "safetensors>=0.4.3" "huggingface-hub>=0.24.0"
+
+      - name: Download & quantize SDXS-512 to ~650MB GGUF
+        run: |
+          mkdir -p models
+          python scripts/convert_and_quantize.py \
+            --quant-type "${{ inputs.quant_type }}" \
+            --output "models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf"
+
+      - name: Create Release Notes with SHA-256
+        id: meta
+        run: |
+          MODEL_FILE="models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf"
+          SHA_VALUE=$(cut -d' ' -f1 "${MODEL_FILE}.sha256")
+          SIZE_MB=$(du -m "$MODEL_FILE" | cut -f1)
+          echo "model_file=$MODEL_FILE" >> "$GITHUB_OUTPUT"
+          echo "sha_value=$SHA_VALUE" >> "$GITHUB_OUTPUT"
+          echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Model to GitHub Release (Downloadable on Phone)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: model-sdxs-512-${{ inputs.quant_type }}
+          name: "SDXS-512 Offline Model (${{ steps.meta.outputs.size_mb }} MB)"
+          body: |
+            Download the `.gguf` file below onto your Android phone, then open **LumaGen Offline** and select it.
+
+            - **Format**: `${{ inputs.quant_type }}` UNet/CLIP + FP16 VAE
+            - **Size**: `${{ steps.meta.outputs.size_mb }} MB`
+            - **SHA-256 Checksum**: `${{ steps.meta.outputs.sha_value }}`
+          files: |
+            models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf
+            models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf.sha256

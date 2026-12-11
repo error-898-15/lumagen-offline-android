@@ -74,6 +74,59 @@ bool enable_vae_tiling(T& p) {
     return enable_vae_tiling_impl(p, 0);
 }
 
+// LCM models (LCM-Dreamshaper v7) need the "lcm" sampler + "lcm" scheduler, otherwise 4-step
+// output is noisy. Enum spellings differ between stable-diffusion.cpp revisions, so use the
+// string converters (found via dependent lookup) and silently skip whatever does not exist.
+template <class P>
+const char* lcm_name(const P&) {
+    return "lcm";
+}
+
+// Overload priority: highest rank is tried first, the "..." fallback last.
+template <int N>
+struct LcmRank : LcmRank<N - 1> {};
+template <>
+struct LcmRank<0> {};
+
+// sampler + scheduler (scheduler converter spelled str_to_schedule)
+template <class P>
+auto set_lcm_impl(P& p, LcmRank<3>)
+    -> decltype((void)(p.sample_params.sample_method = str_to_sample_method(lcm_name(p))),
+                (void)(p.sample_params.scheduler = str_to_schedule(lcm_name(p))), bool()) {
+    p.sample_params.sample_method = str_to_sample_method(lcm_name(p));
+    p.sample_params.scheduler = str_to_schedule(lcm_name(p));
+    return true;
+}
+
+// sampler + scheduler (scheduler converter spelled str_to_scheduler)
+template <class P>
+auto set_lcm_impl(P& p, LcmRank<2>)
+    -> decltype((void)(p.sample_params.sample_method = str_to_sample_method(lcm_name(p))),
+                (void)(p.sample_params.scheduler = str_to_scheduler(lcm_name(p))), bool()) {
+    p.sample_params.sample_method = str_to_sample_method(lcm_name(p));
+    p.sample_params.scheduler = str_to_scheduler(lcm_name(p));
+    return true;
+}
+
+// sampler only
+template <class P>
+auto set_lcm_impl(P& p, LcmRank<1>)
+    -> decltype((void)(p.sample_params.sample_method = str_to_sample_method(lcm_name(p))), bool()) {
+    p.sample_params.sample_method = str_to_sample_method(lcm_name(p));
+    return true;
+}
+
+// nothing available in this revision
+template <class P>
+bool set_lcm_impl(P&, LcmRank<0>) {
+    return false;
+}
+
+template <class P>
+bool set_lcm_sampler(P& p) {
+    return set_lcm_impl(p, LcmRank<3>{});
+}
+
 // New API: bool generate_image(ctx, params, &images, &count)
 template <class Ctx, class Params, class Img>
 auto run_generate(Ctx* ctx, const Params* params, Img** images, int* count, int)
@@ -384,6 +437,9 @@ GenerationResult SdEngine::generate(
         img_params.sample_params.sample_steps = bridge_state.total_steps;
         img_params.sample_params.guidance.txt_cfg = request.cfg_scale;
         enable_vae_tiling(img_params);
+        if (!set_lcm_sampler(img_params)) {
+            LOGW("LCM sampler/scheduler could not be selected in this stable-diffusion.cpp revision");
+        }
 
         // ---- Inference -----------------------------------------------------
         const bool ok = run_generate(ctx, &img_params, &images, &image_count, 0);

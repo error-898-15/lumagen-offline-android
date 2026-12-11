@@ -31,8 +31,8 @@ from PIL import Image
 
 REPO_ID = "SimianLuo/LCM_Dreamshaper_v7"
 
-# Same stable-diffusion.cpp commit that the Android app (CMakeLists.txt) is pinned to,
-# so the GGUF written here is always readable by the engine inside the APK.
+# stable-diffusion.cpp commit used ONLY for the sd-cli converter / smoke test in this script.
+# (The Android app engine is pinned separately in app/src/main/cpp/CMakeLists.txt.)
 SD_CPP_URL = "https://github.com/leejet/stable-diffusion.cpp.git"
 SD_CPP_COMMIT = "9e2415c"
 

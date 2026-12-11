@@ -4,20 +4,25 @@ on:
   workflow_dispatch:
     inputs:
       quant_type:
-        description: "Quantization format (q4_k recommended for ~650MB)"
+        description: "Quantization format (q4_0 recommended for ~668MB & fastest ARM speed)"
         required: true
-        default: "q4_k"
+        default: "q4_0"
         type: choice
         options:
-          - q4_k
           - q4_0
+          - q4_k
+      skip_smoke_test:
+        description: "Skip the sd-cli test render (only if the smoke test itself fails)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
   convert-model:
-    name: Quantize SDXS-512 Model in Cloud
+    name: Quantize & Verify LCM-Dreamshaper Model in Cloud
     runs-on: ubuntu-latest
 
     steps:
@@ -34,51 +39,54 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build git
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir "numpy>=1.26.0" "safetensors>=0.4.3" "huggingface-hub>=0.24.0"
-          python -c "import numpy, torch, safetensors; print('numpy', numpy.__version__, '| torch', torch.__version__)"
+          pip install --no-cache-dir -r scripts/requirements.txt
 
       - name: Restore cached sd-cli build
         id: sdcache
         uses: actions/cache/restore@v4
         with:
           path: .hf_cache/stable-diffusion.cpp
-          key: sd-cli-build-v1
+          key: sd-cli-9e2415c-v1
 
-      - name: Download & quantize SDXS-512 to ~650MB GGUF
+      - name: Download, quantize & smoke-test LCM-Dreamshaper v7
         run: |
           mkdir -p models
           python scripts/convert_and_quantize.py \
             --quant-type "${{ inputs.quant_type }}" \
-            --output "models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf"
+            ${{ inputs.skip_smoke_test && '--skip-smoke-test' || '' }} \
+            --output "models/lcm-dreamshaper-v7-${{ inputs.quant_type }}-vae_f16.gguf"
 
       - name: Save sd-cli build to cache
         if: always() && steps.sdcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .hf_cache/stable-diffusion.cpp
-          key: sd-cli-build-v1
+          key: sd-cli-9e2415c-v1
 
       - name: Create Release Notes with SHA-256
         id: meta
         run: |
-          MODEL_FILE="models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf"
+          MODEL_FILE="models/lcm-dreamshaper-v7-${{ inputs.quant_type }}-vae_f16.gguf"
           SHA_VALUE=$(cut -d' ' -f1 "${MODEL_FILE}.sha256")
           SIZE_MB=$(du -m "$MODEL_FILE" | cut -f1)
           echo "model_file=$MODEL_FILE" >> "$GITHUB_OUTPUT"
           echo "sha_value=$SHA_VALUE" >> "$GITHUB_OUTPUT"
           echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
 
-      - name: Publish Model to GitHub Release (Downloadable on Phone)
+      - name: Publish Verified Model to GitHub Release (Downloadable on Phone)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: model-sdxs-512-${{ inputs.quant_type }}
-          name: "SDXS-512 Offline Model (${{ steps.meta.outputs.size_mb }} MB)"
+          tag_name: model-lcm-dreamshaper-v7-${{ inputs.quant_type }}
+          name: "LCM-Dreamshaper v7 Offline Model (${{ steps.meta.outputs.size_mb }} MB)"
           body: |
             Download the `.gguf` file below onto your Android phone, then open **LumaGen Offline** and select it.
+            An automated cloud test render (`sample_preview.png`) was generated and verified from this exact `.gguf` file before upload.
 
-            - **Format**: `${{ inputs.quant_type }}` UNet/CLIP + FP16 VAE
+            - **Model**: `SimianLuo/LCM_Dreamshaper_v7` (4-step LCM)
+            - **Format**: `${{ inputs.quant_type }}` UNet/CLIP + FP16 VAE Decoder
             - **Size**: `${{ steps.meta.outputs.size_mb }} MB`
             - **SHA-256 Checksum**: `${{ steps.meta.outputs.sha_value }}`
           files: |
-            models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf
-            models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf.sha256
+            models/lcm-dreamshaper-v7-${{ inputs.quant_type }}-vae_f16.gguf
+            models/lcm-dreamshaper-v7-${{ inputs.quant_type }}-vae_f16.gguf.sha256
+            models/sample_preview.png

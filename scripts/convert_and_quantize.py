@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Download IDKiro/sdxs-512-0.9 from Hugging Face, assemble an FP16 SD checkpoint,
-quantize UNet + CLIP to Q4_K while keeping VAE in FP16 for color fidelity,
-and output a single ~600-700 MB GGUF file + SHA-256 checksum for Android mmap.
+Download SimianLuo/LCM_Dreamshaper_v7 from Hugging Face, convert via the official
+Diffusers -> LDM checkpoint converter, quantize UNet + CLIP to Q4_0 while keeping
+the VAE decoder in FP16 for true color accuracy, and verify the generated GGUF
+with an actual sd-cli inference smoke test before releasing.
 
 Usage:
     pip install -r scripts/requirements.txt
-    python scripts/convert_and_quantize.py --output models/sdxs-512-q4_k-vae_f16.gguf
+    python scripts/convert_and_quantize.py --output models/lcm-dreamshaper-v7-q4_0-vae_f16.gguf
 """
 
 from __future__ import annotations
@@ -14,27 +15,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
-from typing import Dict
 
-try:
-    import numpy  # noqa: F401  (safetensors.torch.save_file needs numpy)
-except ImportError:
-    print("Installing missing dependency: numpy ...")
-    subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "numpy"], check=True)
-    import numpy  # noqa: F401
-
+import numpy as np
 import torch
+from diffusers import StableDiffusionPipeline
 from huggingface_hub import snapshot_download
-from safetensors.torch import load_file, save_file
+from PIL import Image
 
 
-REPO_ID = "IDKiro/sdxs-512-0.9"
+REPO_ID = "SimianLuo/LCM_Dreamshaper_v7"
+
+# Same stable-diffusion.cpp commit that the Android app (CMakeLists.txt) is pinned to,
+# so the GGUF written here is always readable by the engine inside the APK.
+SD_CPP_URL = "https://github.com/leejet/stable-diffusion.cpp.git"
+SD_CPP_COMMIT = "9e2415c"
 
 # sd-cli is case-sensitive: it accepts "q4_K" but rejects "q4_k" ("invalid weight format")
 SD_CLI_TYPE_NAMES = {
@@ -43,169 +43,10 @@ SD_CLI_TYPE_NAMES = {
     "q5_0": "q5_0",
     "q8_0": "q8_0",
 }
-
-UNET_CONVERSION_MAP = [
-    ("time_embed.0.weight", "time_embedding.linear_1.weight"),
-    ("time_embed.0.bias", "time_embedding.linear_1.bias"),
-    ("time_embed.2.weight", "time_embedding.linear_2.weight"),
-    ("time_embed.2.bias", "time_embedding.linear_2.bias"),
-    ("input_blocks.0.0.weight", "conv_in.weight"),
-    ("input_blocks.0.0.bias", "conv_in.bias"),
-    ("out.0.weight", "conv_norm_out.weight"),
-    ("out.0.bias", "conv_norm_out.bias"),
-    ("out.2.weight", "conv_out.weight"),
-    ("out.2.bias", "conv_out.bias"),
-]
-
-VAE_CONVERSION_MAP = [
-    ("nin_shortcut", "conv_shortcut"),
-    ("norm_out", "conv_norm_out"),
-    ("mid.attn_1.", "mid_block.attentions.0."),
-]
-
-
-def _build_sd_unet_key_map(diffusers_state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """Convert Diffusers UNet2DConditionModel keys into LDM UNet keys expected by stable-diffusion.cpp."""
-    out: Dict[str, torch.Tensor] = {}
-
-    for ldm_key, diff_key in UNET_CONVERSION_MAP:
-        if diff_key in diffusers_state:
-            out[f"model.diffusion_model.{ldm_key}"] = diffusers_state[diff_key].half()
-
-    # Down blocks
-    for i in range(4):
-        for j in range(2):
-            block_id = 3 * i + j + 1
-            for prefix_pair in [
-                (f"input_blocks.{block_id}.0.in_layers.0.", f"down_blocks.{i}.resnets.{j}.norm1."),
-                (f"input_blocks.{block_id}.0.in_layers.2.", f"down_blocks.{i}.resnets.{j}.conv1."),
-                (f"input_blocks.{block_id}.0.emb_layers.1.", f"down_blocks.{i}.resnets.{j}.time_emb_proj."),
-                (f"input_blocks.{block_id}.0.out_layers.0.", f"down_blocks.{i}.resnets.{j}.norm2."),
-                (f"input_blocks.{block_id}.0.out_layers.3.", f"down_blocks.{i}.resnets.{j}.conv2."),
-                (f"input_blocks.{block_id}.0.skip_connection.", f"down_blocks.{i}.resnets.{j}.conv_shortcut."),
-            ]:
-                for suffix in ("weight", "bias"):
-                    dk = prefix_pair[1] + suffix
-                    if dk in diffusers_state:
-                        out[f"model.diffusion_model.{prefix_pair[0]}{suffix}"] = diffusers_state[dk].half()
-
-            # Attention inside down_blocks
-            attn_prefix = f"down_blocks.{i}.attentions.{j}."
-            ldm_attn_prefix = f"input_blocks.{block_id}.1."
-            for key, tensor in diffusers_state.items():
-                if key.startswith(attn_prefix):
-                    rel = key[len(attn_prefix):]
-                    out[f"model.diffusion_model.{ldm_attn_prefix}{rel}"] = tensor.half()
-
-        # Downsamplers
-        ds_prefix = f"down_blocks.{i}.downsamplers.0.conv."
-        ldm_ds_id = 3 * (i + 1)
-        for suffix in ("weight", "bias"):
-            dk = ds_prefix + suffix
-            if dk in diffusers_state:
-                out[f"model.diffusion_model.input_blocks.{ldm_ds_id}.0.op.{suffix}"] = diffusers_state[dk].half()
-
-    # Mid block
-    for j in range(2):
-        for prefix_pair in [
-            (f"middle_block.{j * 2}.in_layers.0.", f"mid_block.resnets.{j}.norm1."),
-            (f"middle_block.{j * 2}.in_layers.2.", f"mid_block.resnets.{j}.conv1."),
-            (f"middle_block.{j * 2}.emb_layers.1.", f"mid_block.resnets.{j}.time_emb_proj."),
-            (f"middle_block.{j * 2}.out_layers.0.", f"mid_block.resnets.{j}.norm2."),
-            (f"middle_block.{j * 2}.out_layers.3.", f"mid_block.resnets.{j}.conv2."),
-        ]:
-            for suffix in ("weight", "bias"):
-                dk = prefix_pair[1] + suffix
-                if dk in diffusers_state:
-                    out[f"model.diffusion_model.{prefix_pair[0]}{suffix}"] = diffusers_state[dk].half()
-
-    for key, tensor in diffusers_state.items():
-        if key.startswith("mid_block.attentions.0."):
-            rel = key[len("mid_block.attentions.0."):]
-            out[f"model.diffusion_model.middle_block.1.{rel}"] = tensor.half()
-
-    # Up blocks
-    for i in range(4):
-        for j in range(3):
-            block_id = 3 * i + j
-            for prefix_pair in [
-                (f"output_blocks.{block_id}.0.in_layers.0.", f"up_blocks.{i}.resnets.{j}.norm1."),
-                (f"output_blocks.{block_id}.0.in_layers.2.", f"up_blocks.{i}.resnets.{j}.conv1."),
-                (f"output_blocks.{block_id}.0.emb_layers.1.", f"up_blocks.{i}.resnets.{j}.time_emb_proj."),
-                (f"output_blocks.{block_id}.0.out_layers.0.", f"up_blocks.{i}.resnets.{j}.norm2."),
-                (f"output_blocks.{block_id}.0.out_layers.3.", f"up_blocks.{i}.resnets.{j}.conv2."),
-                (f"output_blocks.{block_id}.0.skip_connection.", f"up_blocks.{i}.resnets.{j}.conv_shortcut."),
-            ]:
-                for suffix in ("weight", "bias"):
-                    dk = prefix_pair[1] + suffix
-                    if dk in diffusers_state:
-                        out[f"model.diffusion_model.{prefix_pair[0]}{suffix}"] = diffusers_state[dk].half()
-
-            attn_prefix = f"up_blocks.{i}.attentions.{j}."
-            ldm_attn_prefix = f"output_blocks.{block_id}.1."
-            for key, tensor in diffusers_state.items():
-                if key.startswith(attn_prefix):
-                    rel = key[len(attn_prefix):]
-                    out[f"model.diffusion_model.{ldm_attn_prefix}{rel}"] = tensor.half()
-
-        us_prefix = f"up_blocks.{i}.upsamplers.0.conv."
-        ldm_us_id = 3 * i + 2
-        upsample_idx = 2 if i > 0 else 1
-        for suffix in ("weight", "bias"):
-            dk = us_prefix + suffix
-            if dk in diffusers_state:
-                out[f"model.diffusion_model.output_blocks.{ldm_us_id}.{upsample_idx}.conv.{suffix}"] = diffusers_state[dk].half()
-
-    # Fallback: preserve any remaining UNet keys directly if SDXS uses custom distilled layers
-    if len(out) < 100:
-        for k, v in diffusers_state.items():
-            out[f"model.diffusion_model.{k}"] = v.half()
-
-    return out
-
-
-def _convert_vae_to_ldm(vae_state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """Convert Diffusers AutoencoderKL / TinyVAE weights into LDM first_stage_model FP16 keys."""
-    out: Dict[str, torch.Tensor] = {}
-    for key, tensor in vae_state.items():
-        new_key = key
-        if new_key.startswith("encoder.") or new_key.startswith("decoder.") or new_key.startswith("quant_conv.") or new_key.startswith("post_quant_conv."):
-            for ldm_part, diff_part in VAE_CONVERSION_MAP:
-                new_key = new_key.replace(diff_part, ldm_part)
-            new_key = re.sub(r"down_blocks\.(\d+)\.resnets\.(\d+)\.", r"down.\1.block.\2.", new_key)
-            new_key = re.sub(r"down_blocks\.(\d+)\.downsamplers\.0\.", r"down.\1.downsample.", new_key)
-            new_key = re.sub(r"up_blocks\.(\d+)\.resnets\.(\d+)\.", lambda m: f"up.{3 - int(m.group(1))}.block.{m.group(2)}.", new_key)
-            new_key = re.sub(r"up_blocks\.(\d+)\.upsamplers\.0\.", lambda m: f"up.{3 - int(m.group(1))}.upsample.", new_key)
-            new_key = new_key.replace("mid_block.resnets.0.", "mid.block_1.")
-            new_key = new_key.replace("mid_block.resnets.1.", "mid.block_2.")
-            new_key = new_key.replace("to_q.", "q.").replace("to_k.", "k.").replace("to_v.", "v.").replace("to_out.0.", "proj_out.")
-        out[f"first_stage_model.{new_key}"] = tensor.half()
-    return out
-
-
-def _convert_clip_to_ldm(clip_state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    out: Dict[str, torch.Tensor] = {}
-    for key, tensor in clip_state.items():
-        if key == "text_model.embeddings.position_ids":
-            continue
-        out[f"cond_stage_model.transformer.{key}"] = tensor.half()
-    return out
-
-
-def _load_component_weights(folder: Path) -> Dict[str, torch.Tensor]:
-    st_file = folder / "diffusion_pytorch_model.safetensors"
-    if not st_file.exists():
-        st_file = folder / "model.safetensors"
-    if st_file.exists():
-        return load_file(str(st_file), device="cpu")
-
-    bin_file = folder / "diffusion_pytorch_model.bin"
-    if not bin_file.exists():
-        bin_file = folder / "pytorch_model.bin"
-    if bin_file.exists():
-        return torch.load(str(bin_file), map_location="cpu", weights_only=True)
-
-    raise FileNotFoundError(f"No weights found in {folder}")
+OFFICIAL_CONVERTER_URL = (
+    "https://raw.githubusercontent.com/huggingface/diffusers/v0.31.0/"
+    "scripts/convert_diffusers_to_original_stable_diffusion.py"
+)
 
 
 def ensure_sd_cli(explicit_path: str | None, work_dir: Path) -> Path:
@@ -221,14 +62,17 @@ def ensure_sd_cli(explicit_path: str | None, work_dir: Path) -> Path:
 
     repo_dir = work_dir / "stable-diffusion.cpp"
     build_dir = repo_dir / "build"
-    candidate = build_dir / "bin" / "sd-cli"
-    if candidate.exists():
-        return candidate
+    for candidate in (build_dir / "bin" / "sd-cli", build_dir / "sd-cli"):
+        if candidate.exists():
+            return candidate
 
-    print("[1/4] Building sd-cli converter from leejet/stable-diffusion.cpp...")
+    print("[2/5] Building sd-cli converter & verifier from leejet/stable-diffusion.cpp...")
     if not repo_dir.exists():
+        # ggml / libwebp / libwebm are git submodules -> they MUST be checked out, otherwise cmake fails
+        subprocess.run(["git", "clone", SD_CPP_URL, str(repo_dir)], check=True)
+        subprocess.run(["git", "-C", str(repo_dir), "checkout", SD_CPP_COMMIT], check=True)
         subprocess.run(
-            ["git", "clone", "--depth", "1", "--recursive", "--shallow-submodules", "https://github.com/leejet/stable-diffusion.cpp.git", str(repo_dir)],
+            ["git", "-C", str(repo_dir), "submodule", "update", "--init", "--recursive", "--depth", "1"],
             check=True,
         )
     subprocess.run(
@@ -239,12 +83,10 @@ def ensure_sd_cli(explicit_path: str | None, work_dir: Path) -> Path:
         ["cmake", "--build", str(build_dir), "--target", "sd-cli", f"-j{os.cpu_count() or 4}"],
         check=True,
     )
-    if not candidate.exists():
-        alt = build_dir / "sd-cli"
-        if alt.exists():
-            return alt
-        raise FileNotFoundError("Compiled sd-cli binary was not found in build directory.")
-    return candidate
+    for candidate in (build_dir / "bin" / "sd-cli", build_dir / "sd-cli"):
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError("Compiled sd-cli binary was not found in build directory.")
 
 
 def compute_sha256(path: Path) -> str:
@@ -255,62 +97,117 @@ def compute_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def verify_rendered_image(image_path: Path) -> tuple[float, int]:
+    if not image_path.exists():
+        raise RuntimeError(f"Smoke-test image missing: {image_path}")
+    img = Image.open(image_path).convert("RGB")
+    arr = np.asarray(img, dtype=np.float32)
+    stddev = float(arr.std())
+    dynamic_range = int(arr.max() - arr.min())
+    print(f"  Smoke-test stats -> size={img.size}, stddev={stddev:.2f}, range={dynamic_range}")
+    if stddev < 8.0 or dynamic_range < 50:
+        raise RuntimeError(
+            f"Smoke-test failed! Generated image appears flat/blank "
+            f"(stddev={stddev:.2f}, range={dynamic_range}). Aborting release."
+        )
+    return stddev, dynamic_range
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Convert & quantize SDXS-512 to ~650MB GGUF for Android 4GB RAM")
-    parser.add_argument("--repo", default=REPO_ID, help="Hugging Face model repository ID")
-    parser.add_argument("--output", default="sdxs-512-q4_k-vae_f16.gguf", help="Output GGUF file path")
-    parser.add_argument("--quant-type", default="q4_k", type=str.lower, choices=["q4_0", "q4_k", "q5_0", "q8_0"], help="UNet/CLIP quantization type")
+    parser = argparse.ArgumentParser(
+        description="Convert & quantize LCM_Dreamshaper_v7 to ~660MB GGUF for Android 4GB RAM"
+    )
+    parser.add_argument("--repo", default=REPO_ID, help="Hugging Face Diffusers model repository ID")
+    parser.add_argument(
+        "--output",
+        default="models/lcm-dreamshaper-v7-q4_0-vae_f16.gguf",
+        help="Output GGUF file path",
+    )
+    parser.add_argument(
+        "--quant-type",
+        default="q4_0",
+        type=str.lower,
+        choices=["q4_0", "q4_k", "q5_0", "q8_0"],
+        help="UNet/CLIP quantization type (q4_0 is fastest on ARMv8 phones and ~668 MB)",
+    )
     parser.add_argument("--sd-cli", default=None, help="Path to compiled stable-diffusion.cpp sd-cli executable")
     parser.add_argument("--cache-dir", default=".hf_cache", help="Local Hugging Face snapshot cache directory")
+    parser.add_argument("--skip-smoke-test", action="store_true", help="Skip sd-cli test render validation")
     args = parser.parse_args()
 
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    preview_path = out_path.parent / "sample_preview.png"
 
-    print(f"[1/4] Downloading {args.repo} from Hugging Face...")
+    print(f"[1/5] Downloading {args.repo} from Hugging Face...")
     snapshot_dir = Path(
         snapshot_download(
             repo_id=args.repo,
             cache_dir=args.cache_dir,
-            ignore_patterns=["*.onnx", "*.onnx_data", "*.msgpack", "*.h5"],
+            ignore_patterns=[
+                "*.onnx",
+                "*.onnx_data",
+                "*.msgpack",
+                "*.h5",
+                "*LCM_Dreamshaper_v7_4k*",
+                "safety_checker/*",
+                "feature_extractor/*",
+            ],
         )
     )
 
-    with tempfile.TemporaryDirectory(prefix="sdxs_convert_") as tmp_str:
+    sd_cli_bin = ensure_sd_cli(args.sd_cli, Path(args.cache_dir).resolve())
+
+    with tempfile.TemporaryDirectory(prefix="lcm_convert_") as tmp_str:
         tmp_dir = Path(tmp_str)
-        merged_safetensors = tmp_dir / "sdxs-512-fp16-merged.safetensors"
+        bin_pipeline_dir = tmp_dir / "diffusers_bin"
+        converter_script = tmp_dir / "convert_diffusers_to_original_stable_diffusion.py"
+        merged_safetensors = tmp_dir / "lcm-dreamshaper-v7-fp16.safetensors"
 
-        print("[2/4] Assembling UNet + CLIP + FP16 VAE into unified safetensors...")
-        merged_state: Dict[str, torch.Tensor] = {}
-        merged_state.update(_build_sd_unet_key_map(_load_component_weights(snapshot_dir / "unet")))
-        merged_state.update(_convert_clip_to_ldm(_load_component_weights(snapshot_dir / "text_encoder")))
-        merged_state.update(_convert_vae_to_ldm(_load_component_weights(snapshot_dir / "vae")))
+        print("[3/5] Converting Diffusers weights to standard FP16 SD 1.5 checkpoint...")
+        pipe = StableDiffusionPipeline.from_pretrained(
+            str(snapshot_dir),
+            torch_dtype=torch.float16,
+            safety_checker=None,
+            feature_extractor=None,
+            requires_safety_checker=False,
+        )
+        pipe.save_pretrained(str(bin_pipeline_dir), safe_serialization=True)
+        del pipe
 
-        # safetensors rejects shared-memory / non-contiguous tensors -> make each one independent
-        for _k in list(merged_state.keys()):
-            merged_state[_k] = merged_state[_k].detach().contiguous().clone()
+        urllib.request.urlretrieve(OFFICIAL_CONVERTER_URL, converter_script)
+        subprocess.run(
+            [
+                sys.executable,
+                str(converter_script),
+                "--model_path",
+                str(bin_pipeline_dir),
+                "--checkpoint_path",
+                str(merged_safetensors),
+                "--use_safetensors",
+                "--half",
+            ],
+            check=True,
+        )
 
-        save_file(merged_state, str(merged_safetensors))
-        del merged_state
-
-        sd_cli_bin = ensure_sd_cli(args.sd_cli, Path(args.cache_dir).resolve())
-
-        print(f"[3/4] Quantizing UNet+CLIP to {args.quant_type.upper()} while keeping VAE in FP16...")
-        cmd = [
-            str(sd_cli_bin),
-            "-M",
-            "convert",
-            "-m",
-            str(merged_safetensors),
-            "-o",
-            str(out_path),
-            "--type",
-            SD_CLI_TYPE_NAMES[args.quant_type.lower()],
-            "--tensor-type-rules",
-            r"^first_stage_model\..*=f16,^vae\..*=f16",
-            "-v",
-        ]
-        subprocess.run(cmd, check=True)
+        print(f"[4/5] Quantizing UNet+CLIP to {args.quant_type.upper()} while keeping VAE Decoder in FP16...")
+        subprocess.run(
+            [
+                str(sd_cli_bin),
+                "-M",
+                "convert",
+                "-m",
+                str(merged_safetensors),
+                "-o",
+                str(out_path),
+                "--type",
+                SD_CLI_TYPE_NAMES[args.quant_type.lower()],
+                "--tensor-type-rules",
+                r"^first_stage_model\.decoder\..*=f16,^first_stage_model\.post_quant_conv\..*=f16",
+                "-v",
+            ],
+            check=True,
+        )
 
     if not out_path.exists():
         print("Error: GGUF output was not created.", file=sys.stderr)
@@ -322,18 +219,50 @@ def main() -> int:
         print(f"Error: Output file magic mismatch ({magic!r} != b'GGUF').", file=sys.stderr)
         return 1
 
+    if not args.skip_smoke_test:
+        print("[5/5] Running automated sd-cli smoke test (LCM 4 steps, 384x384, CFG 1.0)...")
+        subprocess.run(
+            [
+                str(sd_cli_bin),
+                "-m",
+                str(out_path),
+                "-p",
+                "a vibrant red apple on a sunlit oak table, crisp editorial photo",
+                "--sampling-method",
+                "lcm",
+                "--scheduler",
+                "lcm",
+                "--steps",
+                "4",
+                "--cfg-scale",
+                "1.0",
+                "-W",
+                "384",
+                "-H",
+                "384",
+                "-s",
+                "42",
+                "-o",
+                str(preview_path),
+            ],
+            check=True,
+        )
+        verify_rendered_image(preview_path)
+
     size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
     sha256 = compute_sha256(out_path)
     sha_file = out_path.with_suffix(".gguf.sha256")
     sha_file.write_text(f"{sha256}  {out_path.name}\n", encoding="utf-8")
 
-    print("[4/4] Conversion Complete!")
-    print(f"  Output File : {out_path}")
-    print(f"  Disk Size   : {size_mb:.2f} MB (4GB RAM budget target: 600-700 MB)")
-    print(f"  SHA-256     : {sha256}")
-    print(f"  Checksum    : {sha_file}")
+    print("Conversion & Verification Complete!")
+    print(f"  Output File   : {out_path}")
+    print(f"  Disk Size     : {size_mb:.2f} MB (4GB RAM budget target: 600-700 MB)")
+    print(f"  SHA-256       : {sha256}")
+    print(f"  Checksum File : {sha_file}")
+    if preview_path.exists():
+        print(f"  Smoke Preview : {preview_path}")
     if size_mb > 750.0:
-        print("  Warning: Size exceeds 750 MB; try --quant-type q4_0 for tighter footprint.")
+        print("  Warning: Size exceeds 750 MB; use --quant-type q4_0 for tighter footprint.")
     return 0
 
 

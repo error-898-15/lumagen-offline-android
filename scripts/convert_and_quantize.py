@@ -36,6 +36,14 @@ from safetensors.torch import load_file, save_file
 
 REPO_ID = "IDKiro/sdxs-512-0.9"
 
+# sd-cli is case-sensitive: it accepts "q4_K" but rejects "q4_k" ("invalid weight format")
+SD_CLI_TYPE_NAMES = {
+    "q4_0": "q4_0",
+    "q4_k": "q4_K",
+    "q5_0": "q5_0",
+    "q8_0": "q8_0",
+}
+
 UNET_CONVERSION_MAP = [
     ("time_embed.0.weight", "time_embedding.linear_1.weight"),
     ("time_embed.0.bias", "time_embedding.linear_1.bias"),
@@ -251,7 +259,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Convert & quantize SDXS-512 to ~650MB GGUF for Android 4GB RAM")
     parser.add_argument("--repo", default=REPO_ID, help="Hugging Face model repository ID")
     parser.add_argument("--output", default="sdxs-512-q4_k-vae_f16.gguf", help="Output GGUF file path")
-    parser.add_argument("--quant-type", default="q4_k", choices=["q4_0", "q4_k", "q5_0", "q8_0"], help="UNet/CLIP quantization type")
+    parser.add_argument("--quant-type", default="q4_k", type=str.lower, choices=["q4_0", "q4_k", "q5_0", "q8_0"], help="UNet/CLIP quantization type")
     parser.add_argument("--sd-cli", default=None, help="Path to compiled stable-diffusion.cpp sd-cli executable")
     parser.add_argument("--cache-dir", default=".hf_cache", help="Local Hugging Face snapshot cache directory")
     args = parser.parse_args()
@@ -297,7 +305,7 @@ def main() -> int:
             "-o",
             str(out_path),
             "--type",
-            args.quant_type,
+            SD_CLI_TYPE_NAMES[args.quant_type.lower()],
             "--tensor-type-rules",
             r"^first_stage_model\..*=f16,^vae\..*=f16",
             "-v",

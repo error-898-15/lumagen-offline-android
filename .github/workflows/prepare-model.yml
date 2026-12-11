@@ -37,12 +37,26 @@ jobs:
           pip install --no-cache-dir "numpy>=1.26.0" "safetensors>=0.4.3" "huggingface-hub>=0.24.0"
           python -c "import numpy, torch, safetensors; print('numpy', numpy.__version__, '| torch', torch.__version__)"
 
+      - name: Restore cached sd-cli build
+        id: sdcache
+        uses: actions/cache/restore@v4
+        with:
+          path: .hf_cache/stable-diffusion.cpp
+          key: sd-cli-build-v1
+
       - name: Download & quantize SDXS-512 to ~650MB GGUF
         run: |
           mkdir -p models
           python scripts/convert_and_quantize.py \
             --quant-type "${{ inputs.quant_type }}" \
             --output "models/sdxs-512-${{ inputs.quant_type }}-vae_f16.gguf"
+
+      - name: Save sd-cli build to cache
+        if: always() && steps.sdcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .hf_cache/stable-diffusion.cpp
+          key: sd-cli-build-v1
 
       - name: Create Release Notes with SHA-256
         id: meta

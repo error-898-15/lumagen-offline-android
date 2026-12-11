@@ -76,7 +76,7 @@ def ensure_sd_cli(explicit_path: str | None, work_dir: Path) -> Path:
             check=True,
         )
     subprocess.run(
-        ["cmake", "-S", str(repo_dir), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "-S", str(repo_dir), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"],
         check=True,
     )
     subprocess.run(

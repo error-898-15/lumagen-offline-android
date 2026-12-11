@@ -40,6 +40,9 @@ jobs:
           sudo apt-get install -y cmake ninja-build git
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir -r scripts/requirements.txt
+          # explicit install too, so the job works even if scripts/requirements.txt in the repo is outdated
+          pip install --no-cache-dir diffusers transformers accelerate pillow numpy safetensors huggingface-hub
+          python -c "import diffusers, transformers, PIL, numpy, safetensors, torch; print('deps ok | diffusers', diffusers.__version__, '| torch', torch.__version__)"
 
       - name: Restore cached sd-cli build
         id: sdcache

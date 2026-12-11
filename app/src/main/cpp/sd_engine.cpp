@@ -443,8 +443,12 @@ GenerationResult SdEngine::generate(
     if (images) release_images(images, image_count);
     if (ctx) free_sd_ctx(ctx);
 
-    // Immediately return freed native pages back to the Android kernel
-    malloc_trim(0);
+    // Immediately return freed native pages back to the Android kernel.
+    // bionic (Android libc) has no malloc_trim(); it uses mallopt(M_PURGE) instead,
+    // and only on versions whose <malloc.h> defines it.
+#if defined(__ANDROID__) && defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
 
     sd_set_progress_callback(nullptr, nullptr);
     sd_set_log_callback(nullptr, nullptr);

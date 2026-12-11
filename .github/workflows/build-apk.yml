@@ -65,8 +65,14 @@ jobs:
 
       - name: Ensure Gradle wrapper and permissions
         run: |
-          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
-            gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }} --distribution-type bin
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ] || [ ! -f gradlew ]; then
+            # Generate the wrapper in an empty temp dir so it never evaluates this project's build scripts
+            WRAP_DIR="$(mktemp -d)"
+            (cd "$WRAP_DIR" && gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }} --distribution-type bin)
+            mkdir -p gradle/wrapper
+            cp "$WRAP_DIR/gradlew" ./gradlew
+            cp "$WRAP_DIR/gradlew.bat" ./gradlew.bat
+            cp "$WRAP_DIR/gradle/wrapper/gradle-wrapper.jar" gradle/wrapper/gradle-wrapper.jar
           fi
           chmod +x gradlew
 
